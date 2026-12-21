@@ -1,5 +1,5 @@
 # Derived from Connorbelez/linux-asahi-fairydust c4a6c2d for J293.
-# ALARM asahi-@V@-@A@ + geprüfter J293-Patch (31f16a7e).
+# ALARM asahi-@V@-@A@ with the reviewed J293 patch (31f16a7e).
 pkgbase=linux-asahi-fairydust
 pkgname=("$pkgbase")
 pkgver=@V@.asahi@A@.fairydust11

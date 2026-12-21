@@ -1,7 +1,7 @@
 #!/bin/bash
 # Read-only KDE / DRM observation, run from the logged-in user session.
 set -u
-echo "Zeit $(date --iso-8601=seconds)"
+echo "Time $(date --iso-8601=seconds)"
 uname -r
 pacman -Q linux-asahi linux-asahi-fairydust m1n1 uboot-asahi mesa
 echo "m1n1"

@@ -1,5 +1,5 @@
 [Unit]
-Description=Fairydust nach Pacman-Updates prüfen
+Description=Check Fairydust after pacman updates
 
 [Service]
 Type=oneshot

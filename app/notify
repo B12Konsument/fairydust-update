@@ -8,20 +8,20 @@ for ((i=0;i<600;i++)); do
     sleep 1
 done
 if [[ -e /var/lib/pacman/db.lck ]]; then
-    notify-send -a Fairydust 'Pacman arbeitet noch' 'Danach vor dem Neustart fairydust-update im Terminal ausführen.'
+    notify-send -a Fairydust 'Pacman is still running' 'Once all updates finish, run fairydust-update in a terminal before rebooting.'
     exit 0
 fi
 status=0
 /usr/local/bin/fairydust-update --check || status=$?
 case $status in
     0) exit 0 ;;
-    2) title='Fairydust vor dem Neustart aktualisieren'
-       body='Nach Abschluss aller Updates öffnen. Alternativ fairydust-update im Terminal starten.' ;;
-    *) title='Fairydust konnte den Bootzustand nicht prüfen'
-       body='Vor dem Neustart die Diagnose im Terminal ansehen.' ;;
+    2) title='Update Fairydust before rebooting'
+       body='Wait for all updates to finish. Then open the updater here or run fairydust-update in a terminal.' ;;
+    *) title='Fairydust could not verify the boot configuration'
+       body='Open the terminal to review the diagnostics before rebooting.' ;;
 esac
 choice=$(notify-send -a Fairydust -i arch-update-blue -u critical -t 0 \
-    -A 'open=Im Terminal öffnen' -A 'later=Später' "$title" "$body") || exit 1
+    -A 'open=Open in terminal' -A 'later=Later' "$title" "$body") || exit 1
 if [[ $choice == open ]]; then
     if (( status == 2 )); then
         exec /usr/bin/systemd-run --quiet --user --collect /usr/bin/konsole --separate --hold -e /usr/local/bin/fairydust-update

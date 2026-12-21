@@ -22,4 +22,4 @@ sync
 cmp stock-j293.bin boot.bin
 if test -f fairydust.on; then mv -f fairydust.on fairydust.off; fi
 sync
-echo 'Originales m1n1-Abbild wiederhergestellt. Asahi kann nun gestartet werden.'
+echo 'Stock m1n1 image restored. You can now boot Asahi Linux.'

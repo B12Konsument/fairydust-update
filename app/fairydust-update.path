@@ -1,5 +1,5 @@
 [Unit]
-Description=Auf Asahi-Kernel- und Bootloader-Updates achten
+Description=Watch for Asahi kernel and bootloader updates
 
 [Path]
 PathChanged=/run/fairydust-update.pending

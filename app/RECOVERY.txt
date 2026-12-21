@@ -1,33 +1,51 @@
-J293 / ALARM - Rettung fuer die zuletzt gepruefte Kernelversion
-==========================================================
-Bei schwarzem Bildschirm den externen Monitor abziehen. Mac ausschalten.
-Ein/Aus gedrueckt halten, bis die Startoptionen erscheinen. Optionen >
-Fortfahren > Dienstprogramme > Terminal. Alternativ macOS mit sudo nutzen.
+J293 / Arch Linux ARM - Restore the last verified stock boot image
+=================================================================
 
-diskutil list
+If the screen stays black, unplug the external display and shut down the Mac.
+Hold the power button until startup options appear. Select Options >
+Continue, then open Utilities > Terminal. You can also use macOS with sudo.
+
+Run diskutil list. Identify the "EFI - ASAHI" partition and replace diskXsY
+with its identifier in every command below.
+
 diskutil info diskXsY
 
-diskXsY durch die Kennung von "EFI - ASAHI" ersetzen.
-Die Partition UUID MUSS @ESP_PARTUUID@ sein.
-Keine Partition loeschen oder formatieren. Bei Uebereinstimmung:
+The partition UUID must match @ESP_PARTUUID@
+Stop if the UUID differs. Never erase or format a partition.
+If the UUID matches, mount the partition and check its actual mount point.
 
 diskutil mount diskXsY
 diskutil info diskXsY
+
+Adjust the path below to match the mount point reported by diskutil.
+
 cd "/Volumes/EFI - ASAHI/m1n1"
 sh ./restore-macos.sh
 
-Tatsaechlichen Mount Point aus diskutil info verwenden. Bei Erfolg:
+After a successful restore, unmount the partition and boot Asahi Linux.
+The updater leaves the original grub.cfg in place.
+
 cd /
 diskutil unmount diskXsY
-Dann Asahi erneut starten. Die alte grub.cfg wurde nie ersetzt.
 
-Falls das Skript mangels Werkzeug abbricht, UUID nochmals abgleichen.
-Im m1n1-Ordner die Sicherung pruefen (shasum -a 256 stock-j293.bin
-oder openssl dgst -sha256 stock-j293.bin). Erwartet wird
+Manual recovery if a required tool is missing
+--------------------------------------------
+
+Check the partition UUID again. In the m1n1 directory, run
+shasum -a 256 stock-j293.bin or openssl dgst -sha256 stock-j293.bin.
+The SHA-256 digest must match the following value exactly.
+
 @STOCK_HASH@
-Bei genau diesem Wert:
+
+Stop if the digest differs or you cannot verify it. Only if it matches, run
+
 cp stock-j293.bin rescue.tmp && cmp stock-j293.bin rescue.tmp && sync && mv -f rescue.tmp boot.bin && sync && cmp stock-j293.bin boot.bin
-Bei vorhandener Markierung: mv fairydust.on fairydust.off
+
+If the command succeeds, disable the Fairydust marker and flush all writes.
+
+if test -f fairydust.on; then mv -f fairydust.on fairydust.off; fi
 sync
-Nach Rueckkehr in den regulaeren Kernel fairydust-update --check aufrufen.
-Kein altes Abbild nach spaeteren Kernel-/Bootloader-Updates einspielen.
+
+Unmount the partition as described above. After booting the stock kernel,
+run fairydust-update --check. Never reuse an outdated image after a kernel
+or bootloader update.

@@ -1,27 +1,29 @@
 # fairydust-update
 
-Experimental updater for **native USB-C DisplayPort Alt Mode** on the 13-inch M1 MacBook Pro (2020, A2338, **J293**) running Arch Linux ARM with Asahi Linux. The CLI and desktop prompts are in German. This project maintains an **existing dual-kernel installation**. It does not set up a first Fairydust boot.
+Experimental updater for **native USB-C DisplayPort Alt Mode** on the 13-inch M1 MacBook Pro (2020, A2338, **J293**) running Arch Linux ARM with Asahi Linux. This project maintains an **existing dual-kernel installation**. It does not set up a first Fairydust boot.
 
 > [!WARNING]
 > m1n1 supplies the device tree **before GRUB**. Both kernels can fail to boot if that shared image is broken. Verify access to macOS or Recovery and keep an independent backup of the current stock image and recovery instructions before changing boot files.
 
-[Deutsche Kurzanleitung](#deutsche-kurzanleitung) · [Compatibility](#compatibility) · [Recovery](#recovery) · [Sources](#sources-and-licenses)
+[Quick start](#quick-start) · [Compatibility](#compatibility) · [Recovery](#recovery) · [Sources](#sources-and-licenses)
 
-## Deutsche Kurzanleitung
+## Quick start
 
-Auf einem bereits eingerichteten System nach **Abschluss aller Arch-Updates und vor dem Neustart** im Terminal ausführen.
+If the updater is already installed, run this command **after all Arch updates finish and before rebooting**.
 
 ```bash
 fairydust-update --check
 ```
 
-- **0** bedeutet, dass die installierten Versionen und die geprüften Startdateien zusammenpassen. Der laufende Kernel kann noch älter sein.
-- **2** bedeutet, dass eine Änderung nötig ist, um Fairydust zu aktivieren. Wenn du Fairydust verwenden möchtest, starte `fairydust-update` ohne sudo. Prüfe die Meldung vor der Bestätigung.
-- **1** bedeutet, dass die Prüfung fehlgeschlagen ist. Kläre die Ursache vor dem Neustart. Keine Prüfungen umgehen.
+| Exit code | Next step |
+| --- | --- |
+| 0 | The installed kernels and boot files match. The running kernel may still be older. |
+| 2 | To activate or update Fairydust, run `fairydust-update` as your regular user. Review the proposed changes before typing `y` or `yes`. Press Enter to cancel. |
+| 1 | A check failed. Resolve the cause before rebooting. Keep all safety checks enabled. |
 
-Mit `fairydust-update --stock` aktivierst du den regulären Device Tree und die normale GRUB-Auswahl. Das Fairydust-Paket bleibt installiert. Ein späterer Aufruf ohne Optionen kann Fairydust wieder aktivieren.
+To use the stock Asahi device tree and GRUB selection, run `fairydust-update --stock`. This keeps the Fairydust package installed. Running the updater again without options can reactivate Fairydust.
 
-**Für die erste Einrichtung reicht dieses Repository nicht aus.** Der Installer setzt beide Kernel voraus. Die Vorlagen enthalten Platzhalter. Kopiere sie niemals direkt auf die EFI-Partition. Bei einem Startfehler lies die für dein Gerät erzeugte Datei `m1n1/RECOVERY.txt` auf der Asahi-EFI-Partition.
+The installer requires both kernels. The templates contain placeholders. Never copy them directly to the EFI partition. If boot fails, follow the instructions in the device-specific `m1n1/RECOVERY.txt` on your Asahi EFI partition.
 
 ## What it does
 

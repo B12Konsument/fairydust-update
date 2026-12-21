@@ -6,6 +6,6 @@ Target = usr/lib/modules/*/dtbs/*
 Target = usr/lib/asahi-boot/*
 
 [Action]
-Description = Fairydust vor dem Neustart prüfen (KDE-Hinweis oder fairydust-update nach Abschluss aller Updates)
+Description = Check Fairydust after all updates finish and before rebooting (use the KDE notification or run fairydust-update)
 When = PostTransaction
 Exec = /usr/bin/touch /run/fairydust-update.pending
