@@ -106,3 +106,8 @@ After reboot, use `uname -r` and [examples/display-check.sh](examples/display-ch
 - The stock recipe and config come from [asahi-alarm/PKGBUILDs](https://github.com/asahi-alarm/PKGBUILDs/tree/main/linux-asahi) under their upstream terms.
 
 This unofficial community project was developed with AI assistance. It is independent of the upstream projects. The included license texts apply to their respective upstream material. No separate license has been assigned to original additions.
+
+## Contributors
+
+- [@B12Konsument](https://github.com/B12Konsument) — Project owner, hardware testing and validation
+- [@codex](https://github.com/codex) — AI-assisted development, kernel integration, automation and documentation
