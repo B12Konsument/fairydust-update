@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.ruff_cache/
+*.log
+*.bin
+*.dtb
+*.img
+*.pkg.tar.*
+*.tar.*
+*.zip
+*.local
+.env*
+/work/
+/outputs/
+/src/
+/pkg/

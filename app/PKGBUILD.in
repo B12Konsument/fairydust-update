@@ -1,0 +1,53 @@
+# Derived from Connorbelez/linux-asahi-fairydust c4a6c2d for J293.
+# ALARM asahi-@V@-@A@ + geprüfter J293-Patch (31f16a7e).
+pkgbase=linux-asahi-fairydust
+pkgname=("$pkgbase")
+pkgver=@V@.asahi@A@.fairydust11
+pkgrel=@R@
+pkgdesc='Asahi M1 J293 kernel with experimental USB-C DisplayPort'
+arch=('aarch64')
+url='https://github.com/AsahiLinux/linux/tree/fairydust'
+license=('GPL-2.0-only')
+depends=(coreutils kmod initramfs 'm1n1>=1.9.9')
+makedepends=(base-devel bc dtc libelf pahole cpio perl rust rust-src rust-bindgen tar xz python clang)
+options=('!strip' '!debug' '!lto')
+source=('https://github.com/AsahiLinux/linux/archive/asahi-@V@-@A@.tar.gz' config fairydust.patch)
+sha256sums=('@ARCHIVE@'
+'@CONFIG@'
+'218db9504f8018ea884c300701ad14c86437f9f688880d4acd0302b04308055e')
+_srcname=linux-asahi-@V@-@A@
+_release=@V@-@A@-@R@-ARCH-fairydust
+export KBUILD_BUILD_HOST=local-asahi KBUILD_BUILD_USER=linux-asahi-fairydust
+export LOCALVERSION=-fairydust
+prepare() {
+  cd "$_srcname"
+  patch --dry-run --fuzz=0 -Np1 < ../fairydust.patch
+  patch --fuzz=0 -Np1 < ../fairydust.patch
+  sha256sum -c "$startdir/patched.sha256"
+  printf '%s\n' '-@A@-@R@' > localversion.10-pkgrel
+  mkdir -p build/base
+  cp ../config build/base/.config
+  make O="$PWD/build/base" rustavailable
+  make O="$PWD/build/base" olddefconfig
+  make O="$PWD/build/base" -j"${FAIRYDUST_JOBS:-3}" prepare
+  make -s O="$PWD/build/base" kernelrelease > build/base/version
+  cat build/base/version
+  [[ $(<build/base/version) == "$_release" ]] || return 1
+  for setting in ARM64_16K_PAGES=y RUST=y DRM_ASAHI=y DRM_APPLE=m TYPEC_DP_ALTMODE=m PHY_APPLE_ATC=m MUX_APPLE_DPXBAR=m BTRFS_FS=m NVME_APPLE=y; do
+    grep -Fx "CONFIG_$setting" build/base/.config || return 1
+  done
+}
+build() {
+  cd "$_srcname"
+  make O="$PWD/build/base" -j"${FAIRYDUST_JOBS:-3}" all
+}
+package() {
+  cd "$_srcname"
+  local output="$PWD/build/base" modulesdir="$pkgdir/usr/lib/modules/$_release"
+  [[ $(<"$output/include/config/kernel.release") == "$_release" ]] || return 1
+  install -Dm644 "$output/arch/arm64/boot/Image" "$modulesdir/vmlinuz"
+  printf '%s\n' "$pkgbase" | install -Dm644 /dev/stdin "$modulesdir/pkgbase"
+  make O="$output" INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 modules_install
+  install -Dm644 "$output/arch/arm64/boot/dts/apple/t8103-j293.dtb" "$pkgdir/usr/share/$pkgbase/t8103-j293.dtb"
+  rm -f "$modulesdir/source" "$modulesdir/build"
+}

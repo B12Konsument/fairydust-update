@@ -1,0 +1,4 @@
+ALL_kver="/boot/fairydust/vmlinuz-linux-asahi-fairydust"
+PRESETS=('default')
+default_image="/boot/fairydust/initramfs-linux-asahi-fairydust.img"
+default_config="/boot/fairydust/mkinitcpio.conf"

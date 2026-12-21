@@ -1,0 +1,997 @@
+#!/usr/bin/python3 -I
+"""Fairydust on Arch Linux ARM (J293). Build unprivileged, install via sudo only."""
+
+import argparse
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path as P
+
+HERE = P(__file__).resolve().parent
+NAME = "linux-asahi-fairydust"
+BOOT = P("/boot")
+ESP = BOOT / "efi/m1n1"
+MOD = P("/usr/lib/modules")
+STATE = P("/var/lib/asahi-fairydust")
+DTB = P("/usr/share") / NAME / "t8103-j293.dtb"
+PRESET = P("/etc/mkinitcpio.d") / (NAME + ".preset")
+MENU = BOOT / "grub/custom.cfg"
+FD = BOOT / "fairydust"
+MARK = ESP / "fairydust.on"
+BIN = ESP / "boot.bin"
+RESCUE = ESP / "stock-j293.bin"
+ASAHI = P("/usr/lib/asahi-boot")
+ORIG = "@STOCK_HASH@"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+CACHE = P.home() / ".cache/fairydust-update"
+PATHS = [
+    "arch/arm64/boot/dts/apple/t8103-jxxx.dtsi",
+    "drivers/usb/typec/tipd/core.c",
+    "drivers/usb/typec/tipd/tps6598x.h",
+]
+
+
+class Stop(Exception):
+    pass
+
+
+def need(test, msg):
+    if not test:
+        raise Stop(msg)
+
+
+def cmd(*args, **kw):
+    return sp.check_output(args, text=True, **kw).strip()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def version(name):
+    return cmd("pacman", "-Q", name).split()[1]
+
+
+def kernel(name):
+    lines = cmd("pacman", "-Qql", name).splitlines()
+    files = [P(x) for x in lines if x.endswith("/vmlinuz")]
+    need(len(files) == 1 and files[0].parent.parent == MOD, "Unbekanntes Kernellayout für " + name)
+    return files[0].parent.name
+
+
+def machine():
+    need(
+        b"apple,j293" in P("/proc/device-tree/compatible").read_bytes().split(b"\0"), "Nur für J293"
+    )
+    part = (
+        P("/proc/device-tree/chosen/asahi,efi-system-partition")
+        .read_bytes()
+        .rstrip(b"\0")
+        .decode()
+        .lower()
+    )
+    boot = P("/proc/cmdline").read_text().split()
+    root = cmd("findmnt", "-rn", "-o", "UUID", "--mountpoint", "/")
+    esp = cmd("findmnt", "-rn", "-o", "UUID", "--mountpoint", "/boot/efi")
+    need(
+        re.fullmatch(UUID, part)
+        and re.fullmatch(UUID, root)
+        and re.fullmatch("[A-F0-9]{4}-[A-F0-9]{4}", esp)
+        and "root=UUID=" + root in boot
+        and "rootflags=subvol=@" in boot
+        and cmd("findmnt", "-rn", "-o", "PARTUUID", "--mountpoint", "/boot/efi").lower() == part
+        and cmd("findmnt", "-rn", "-o", "FSTYPE", "--mountpoint", "/boot/efi") == "vfat"
+        and cmd("findmnt", "-rn", "-o", "TARGET,FSTYPE,FSROOT", "--target", "/boot").split()
+        == ["/", "btrfs", "/@"],
+        "Unbekannter Bootpfad oder EFI-Partition stimmt nicht mit m1n1 überein.",
+    )
+    return part, root, esp
+
+
+class Target:
+    def __init__(self, version):
+        match = re.fullmatch(r"(\d+\.\d+\.\d+)\.asahi(\d+)-(\d+)", version)
+        need(match, "Unbekanntes ALARM-Versionsformat " + version)
+        self.v, self.a, self.r = match.groups()
+        self.version = version
+        self.tag = f"asahi-{self.v}-{self.a}"
+        self.stock = f"{self.v}-{self.a}-{self.r}-ARCH"
+        self.release = self.stock + "-fairydust"
+        self.pkg = f"{self.v}.asahi{self.a}.fairydust11-{self.r}"
+        self.filename = f"{NAME}-{self.pkg}-aarch64.pkg.tar.xz"
+
+    def menu(self):
+        _, root, esp = machine()
+        template = (
+            (HERE / "grub-2s.cfg")
+            .read_bytes()
+            .replace(b"@ROOT_UUID@", root.encode())
+            .replace(b"@ESP_UUID@", esp.encode())
+        )
+        return template.replace(b"Fairydust 7.3.9 (USB-C)", f"Fairydust {self.v} (USB-C)".encode())
+
+
+def properties(blob):
+    # Parse the flattened tree without relying on a system-wide dtc package.
+    magic, total, pos, strings = struct.unpack_from(">4I", blob)
+    need(magic == 0xD00DFEED and total == len(blob), "Ungültige DTB-Länge")
+    tree = {}
+    stack = []
+    while pos < total:
+        token = struct.unpack_from(">I", blob, pos)[0]
+        pos += 4
+        if token == 1:
+            end = blob.index(0, pos)
+            stack.append(blob[pos:end].decode())
+            pos = (end + 4) & ~3
+        elif token == 2:
+            stack.pop()
+        elif token == 3:
+            size, offset = struct.unpack_from(">II", blob, pos)
+            pos += 8
+            i = strings + offset
+            name = blob[i : blob.index(0, i)].decode()
+            tree[("/".join(stack) or "/", name)] = blob[pos : pos + size]
+            pos = (pos + size + 3) & ~3
+        elif token == 4:
+            continue
+        elif token == 9:
+            need(not stack, "DTB-Struktur unvollständig")
+            return tree
+        else:
+            raise Stop("Ungültiger DTB-Token")
+    raise Stop("DTB-Ende fehlt")
+
+
+def validate_dtb(blob):
+    d = properties(blob)
+    front = "/soc/i2c@235010000/usb-pd@3f/connector"
+    ext = "/soc/dcp@271c00000"
+    phy = d["/aliases", "atcphy1"].rstrip(b"\0").decode()
+    need(
+        d["/", "compatible"].startswith(b"apple,j293\0apple,t8103\0")
+        and d["/aliases", "dcpext"] == ext.encode() + b"\0"
+        and d["/aliases", "sio"] == b"/soc/sio@236400000\0"
+        and d[front, "label"] == b"USB-C Left-front\0"
+        and d[front, "displayport"] == d[ext, "phandle"]
+        and d[ext, "status"] == b"okay\0"
+        and d[ext, "apple,connector-type"] == b"DP\0"
+        and d[ext, "apple,dptx-phy"] == struct.pack(">I", 1)
+        and d[ext, "phys"] == d[phy, "phandle"] + struct.pack(">I", 6)
+        and d.get(("/soc/dcp@231c00000", "status"), b"okay\0") == b"okay\0",
+        "J293/DP/PHY-Zuordnung unerwartet",
+    )
+
+
+def images(raw, folder, fd):
+    # Preserve the exact order, compressed U-Boot payload and m1n1 from ALARM.
+    prefix = (ASAHI / "m1n1.bin").read_bytes()
+    need(prefix and raw.startswith(prefix), "boot.bin passt nicht zum installierten m1n1.")
+    known = [f.read_bytes() for f in folder.glob("*.dtb")]
+    stock = (folder / "t8103-j293.dtb").read_bytes()
+    need(
+        known.count(stock) == 1 and stock != fd,
+        "Regulären J293-Baum prüfen, evtl. bereits DP-Unterstützung.",
+    )
+    pos = len(prefix)
+    where = None
+    while known:
+        magic, n = struct.unpack_from(">II", raw, pos)
+        need(magic == 0xD00DFEED and 40 <= n <= len(raw) - pos, "Unbekanntes m1n1-Abbild.")
+        blob = raw[pos : pos + n]
+        if blob in (stock, fd):
+            need(where is None, "Doppelter J293-Baum")
+            where = (pos, pos + n)
+            blob = stock
+        need(blob in known, "Fremder Device Tree in boot.bin. Keine Änderung.")
+        known.remove(blob)
+        pos += n
+    need(
+        where and gzip.decompress(raw[pos:]) == (ASAHI / "u-boot-nodtb.bin").read_bytes(),
+        "U-Boot oder Zusatzkonfiguration weicht ab.",
+    )
+    i, j = where
+    return raw[:i] + stock + raw[j:], raw[:i] + fd + raw[j:]
+
+
+def plan(same, active, marker, rescue):
+    if not same:
+        return "build"
+    if not active or not marker or not rescue:
+        return "repair"
+    return "ok"
+
+
+def snapshot():
+    machine()
+    need(not P("/var/lib/pacman/db.lck").exists(), "Pacman arbeitet noch. Danach erneut starten.")
+    need(
+        not any(P(p).exists() for p in ["/etc/default/update-m1n1", "/etc/m1n1.conf"]),
+        "Individuelle m1n1-Konfiguration erkannt. Bitte manuell prüfen.",
+    )
+    t = Target(version("linux-asahi"))
+    need(kernel("linux-asahi") == t.stock, "Kernelversion und Paket passen nicht zusammen.")
+    old = kernel(NAME)
+    m = re.fullmatch(r"(\d+\.\d+\.\d+)-(\d+)-(\d+)-ARCH-fairydust", old)
+    need(m, "Unbekannte Fairydust-Version")
+    prev = Target(f"{m[1]}.asahi{m[2]}-{m[3]}")
+    need(version(NAME) == prev.pkg, "Unbekannte lokale Paketversion.")
+    need(MENU.read_bytes() == prev.menu(), "GRUB-Menü wurde individuell geändert. Bitte prüfen.")
+    need(
+        digest(PRESET) == "dc293d27181e69ac0b7e6d50056c3d44b48ca8d50398a1b72b34298e3731ebe6"
+        and digest(FD / "mkinitcpio.conf")
+        == "48a9a51df7992762bc9fbc9f7bd2c834ebad638f78b3b6d4c2c9f605307973d0",
+        "mkinitcpio-Konfiguration geändert.",
+    )
+    for directory, name, release in [(BOOT, "linux-asahi", t.stock), (FD, NAME, old)]:
+        need(
+            digest(directory / ("vmlinuz-" + name)) == digest(MOD / release / "vmlinuz")
+            and (directory / f"initramfs-{name}.img").stat().st_size > 1000000,
+            "Kernel oder initramfs fehlt bzw. weicht ab: " + release,
+        )
+    fd = DTB.read_bytes()
+    validate_dtb(fd)
+    raw = BIN.read_bytes()
+    stock, test = images(raw, MOD / t.stock / "dtbs", fd)
+    marker = MARK.is_file() and MARK.read_text().strip() == sha(test)
+    rescue = (
+        RESCUE.is_file()
+        and digest(RESCUE) == sha(stock)
+        and (ESP / "restore-macos.sh").is_file()
+        and sha(stock) in (ESP / "restore-macos.sh").read_text()
+    )
+    action = plan(old == t.release, raw == test, marker, rescue)
+    if action == "build":
+        need(
+            int(cmd("vercmp", t.pkg, prev.pkg)) > 0,
+            "Die installierte Basis ist älter als Fairydust. Kein Downgrade.",
+        )
+    return t, prev, stock, test, action, sha(raw)
+
+
+def report(s):
+    t, prev, _stock, test, action, h = s
+    print("Fairydust · MacBook Pro J293")
+    print(
+        f"  Aktiv          {os.uname().release}\n  Asahi          {t.stock}\n  Fairydust      {prev.release}"
+    )
+    print("  EFI-Abbild    ", "Fairydust" if sha(test) == h else "Regulärer Asahi-Device-Tree")
+    print(
+        "  GRUB          ",
+        "Fairydust · 2 Sekunden" if MARK.exists() else "Arch Linux · Markierung fehlt",
+    )
+    print(
+        {
+            "ok": "Alles aktuell zum installierten Asahi-Kernel. Keine Änderung nötig.",
+            "repair": "Device Tree, Rettungskopie oder Markierung erneuern. Kein Neubau nötig.",
+            "build": "Neuer Asahi-Kernel erkannt. Fairydust neu bauen und prüfen.",
+        }[action]
+    )
+    if action != "ok" and MARK.exists() and sha(test) != h:
+        print("Achtung: GRUB wählt Fairydust, aber der passende Device Tree fehlt.")
+    if action == "ok" and os.uname().release != t.release:
+        print("Fairydust ist installiert, aber noch nicht gestartet.")
+
+
+def fetch(url, dest=None):
+    args = [
+        "curl",
+        "-q",
+        "-fsSL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "900" if dest else "45",
+    ]
+    if url.startswith("https:"):
+        args += ["--proto", "=https"]
+    if not dest:
+        return cmd(*args, url)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    sp.run([*args, "-o", tmp, url], check=True)
+    tmp.replace(dest)
+
+
+def checked(url, path, h):
+    if not path.exists() or digest(path) != h:
+        fetch(url, path)
+    need(digest(path) == h, "SHA-256 stimmt nicht: " + path.name)
+
+
+def upstream():
+    api = "https://api.github.com/repos/AsahiLinux/linux/"
+    hist = json.loads(fetch(api + "commits?sha=fairydust&per_page=20"))
+    titles = json.loads((HERE / "commits.json").read_text())
+    need(
+        [e["commit"]["message"].splitlines()[0] for e in hist[:11]] == titles,
+        "Fairydust-Entwicklung hat sich geändert. Patch vor dem Neubau neu prüfen.",
+    )
+    head = hist[0]["sha"]
+    base = hist[11]["sha"]
+    data = json.loads(fetch(api + "compare/" + base + "..." + head))
+    need(
+        data["ahead_by"] == 11 and data["behind_by"] == 0 and data["commits"][-1]["sha"] == head,
+        "Unerwarteter Upstream-Verlauf",
+    )
+    changes = {item["filename"]: item for item in data["files"]}
+    patch = (HERE / "fairydust.patch").read_bytes()
+    need(
+        sha(patch) == "218db9504f8018ea884c300701ad14c86437f9f688880d4acd0302b04308055e",
+        "Patch beschädigt",
+    )
+    for p in PATHS:
+        part = patch.decode().split("+++ b/" + p + "\n")[1].split("--- a/")[0]
+        edits = lambda s: [l for l in s.splitlines() if l.startswith(("+", "-"))]
+        need(edits(changes[p]["patch"]) == edits(part), "Geänderte Fairydust-Hunks in " + p)
+    print("Upstream geprüft:", head[:12])
+    return {p: changes[p]["sha"] for p in PATHS}
+
+
+def recipe(t):
+    url = "https://raw.githubusercontent.com/asahi-alarm/PKGBUILDs/"
+    config = MOD / t.stock / "build/.config"
+    need(
+        version("linux-asahi-headers") == t.version and config.is_file(),
+        "Passende linux-asahi-headers fehlen.",
+    )
+    refs = ["main"]
+    for i in range(2):
+        for ref in refs:
+            text = fetch(url + ref + "/linux-asahi/PKGBUILD")
+            if not all(
+                re.search("^" + k + "=" + re.escape(v) + "$", text, re.MULTILINE)
+                for k, v in [("_rcver", t.v), ("_asahirel", t.a), ("pkgrel", t.r)]
+            ):
+                continue
+            hashes = re.search(
+                r"^sha256sums=\(\s*'([a-f0-9]{64})'\s*'([a-f0-9]{64})'\s*\)", text, re.MULTILINE
+            )
+            need(
+                hashes and digest(config) == hashes[2],
+                "ALARM-Prüfsummen oder Konfiguration weichen ab.",
+            )
+            return hashes[1], config
+        refs = [
+            c["sha"]
+            for c in json.loads(
+                fetch(
+                    "https://api.github.com/repos/asahi-alarm/PKGBUILDs/commits?path=linux-asahi/PKGBUILD&per_page=8"
+                )
+            )
+        ]
+    raise Stop("Kein passendes ALARM-Rezept für " + t.version)
+
+
+def tools(folder):
+    # Extract the signed missing build dependencies locally, never run pacman -Sy.
+    cache = CACHE / "deps"
+    cache.mkdir(exist_ok=True)
+    packages = cmd(
+        "pacman", "-Sp", "--print-format", "%n %v %l %h", "bc", "dtc", "rust-bindgen", "rust-src"
+    )
+    for line in packages.splitlines():
+        name, ver, url, h = line.split()
+        need(
+            re.fullmatch("[a-f0-9]{64}", h) and url.startswith(("http://", "https://")),
+            "Unbekannte Paketquelle",
+        )
+        if name == "rust-src":
+            need(
+                ver == version("rust"),
+                "Rust und rust-src passen nicht zusammen. Systemupdate prüfen.",
+            )
+        file = cache / url.split("/")[-1]
+        sig = cache / (file.name + ".sig")
+        checked(url, file, h)
+        if not sig.exists():
+            fetch(url + ".sig", sig)
+        sp.run(["gpgv", "--keyring", "/etc/pacman.d/gnupg/pubring.gpg", sig, file], check=True)
+        sp.run(["bsdtar", "-xf", file, "-C", folder, "usr"], check=True)
+    env = dict(
+        os.environ,
+        PATH=f"{folder}/usr/bin:/usr/bin:/bin",
+        LD_LIBRARY_PATH=f"{folder}/usr/lib",
+        RUST_LIB_SRC=f"{folder}/usr/lib/rustlib/src/rust/library",
+        FAIRYDUST_JOBS="6",
+        XZ_DEFAULTS="-T3",
+    )
+    for key in ("PKGDEST", "SRCDEST", "BUILDDIR", "RUSTUP_TOOLCHAIN", "MAKEFLAGS", "KBUILD_OUTPUT"):
+        env.pop(key, None)
+    need(P(env["RUST_LIB_SRC"] + "/core/src/lib.rs").is_file(), "Rust-Quellen fehlen")
+    return env
+
+
+def sources(t, job):
+    ids = upstream()
+    h, config = recipe(t)
+    tar = CACHE / (t.tag + ".tar.gz")
+    print("Prüfe ALARM-Quellen und die drei J293-Dateien …", flush=True)
+    checked("https://codeload.github.com/AsahiLinux/linux/tar.gz/refs/tags/" + t.tag, tar, h)
+    (job / tar.name).symlink_to(tar)
+    shutil.copyfile(config, job / "config")
+    shutil.copyfile(HERE / "fairydust.patch", job / "fairydust.patch")
+    template = (HERE / "PKGBUILD.in").read_text()
+    for k, v in {"V": t.v, "A": t.a, "R": t.r, "ARCHIVE": h, "CONFIG": digest(config)}.items():
+        template = template.replace("@" + k + "@", v)
+    (job / "PKGBUILD").write_text(template)
+    # Check patch applicability and Git blob identities before any kernel Makefile runs.
+    verify = job / "preflight"
+    verify.mkdir()
+    sp.run(
+        [
+            "bsdtar",
+            "-xf",
+            tar,
+            "--strip-components",
+            "1",
+            "-C",
+            verify,
+            *["linux-" + t.tag + "/" + p for p in PATHS],
+        ],
+        check=True,
+    )
+    sp.run(
+        ["patch", "--batch", "--fuzz=0", "-Np1", "-i", job / "fairydust.patch"],
+        cwd=verify,
+        check=True,
+    )
+    manifest = ""
+    for p in PATHS:
+        need(
+            cmd("git", "hash-object", verify / p) == ids[p],
+            "Abweichung vom aktuellen Upstream in " + p,
+        )
+        manifest += digest(verify / p) + "  " + p + "\n"
+    (job / "patched.sha256").write_text(manifest)
+    print("Archiv, Konfiguration und gepatchte Dateien stimmen überein.")
+
+
+def validate_package(pkg, t):
+    need(cmd("pacman", "-Qp", pkg) == f"{NAME} {t.pkg}", "Falsches Paket")
+    prefix = "usr/lib/modules/" + t.release + "/"
+    dtb = "usr/share/" + NAME + "/t8103-j293.dtb"
+    seen = set()
+    mods = set()
+    payload = {}
+    with tarfile.open(pkg, "r|xz") as archive:
+        for m in archive:
+            p = m.name.removeprefix("./")
+            need(
+                p
+                and not p.startswith("/")
+                and ".." not in p.split("/")
+                and p not in seen
+                and (m.isdir() or m.isfile())
+                and not m.mode & 0o6000
+                and m.uid == m.gid == 0,
+                "Unzulässiger Archiveintrag " + p,
+            )
+            seen.add(p)
+            if m.isdir():
+                need(
+                    prefix.startswith(p + "/")
+                    or p.startswith(prefix + "kernel/")
+                    or p == prefix + "kernel"
+                    or dtb.startswith(p + "/"),
+                    p,
+                )
+                continue
+            need(
+                p
+                in {".PKGINFO", ".BUILDINFO", ".MTREE", dtb, prefix + "pkgbase", prefix + "vmlinuz"}
+                or p.startswith(prefix + "modules.")
+                or (p.startswith(prefix + "kernel/") and p.endswith(".ko")),
+                p,
+            )
+            need(m.size < 200 * 1024**2, "Datei zu groß")
+            data = archive.extractfile(m).read()
+            if p == ".PKGINFO":
+                need(
+                    not re.search(rb"^(conflict|replaces|provides|install) =", data, re.MULTILINE)
+                    and b"arch = aarch64\n" in data,
+                    p,
+                )
+            if p == prefix + "pkgbase":
+                need(data == NAME.encode() + b"\n", p)
+            if p == prefix + "vmlinuz":
+                payload["image"] = sha(data)
+            if p == dtb:
+                validate_dtb(data)
+                payload["dtb"] = sha(data)
+            if p.endswith(".ko"):
+                need(b"vermagic=" + t.release.encode() + b" " in data, p)
+                mods.add(p[len(prefix) :])
+    need(
+        {
+            ".PKGINFO",
+            dtb,
+            prefix + "pkgbase",
+            prefix + "vmlinuz",
+            prefix + "modules.order",
+            prefix + "modules.builtin",
+        }
+        <= seen,
+        "Paket unvollständig",
+    )
+    need(
+        len(mods) > 100
+        and all(
+            any(p.endswith("/" + mod + ".ko") for p in mods)
+            for mod in [
+                "appledrm",
+                "tps6598x",
+                "tps6598x-core",
+                "hid-apple",
+                "phy-apple-atc",
+                "btrfs",
+                "typec_displayport",
+            ]
+        ),
+        "Module fehlen",
+    )
+    print(f"{len(mods)} Kernelmodule und J293-Device-Tree geprüft.")
+    return payload
+
+
+def build(t, prepare=False):
+    need(
+        shutil.disk_usage(CACHE).free > 20 * 1024**3, "Für den Build mindestens 20 GiB freihalten."
+    )
+    job = P(tempfile.mkdtemp(prefix=t.tag + "-", dir=CACHE))
+    print("Arbeitsverzeichnis:", job)
+    sources(t, job)
+    (job / "tools").mkdir()
+    env = tools(job / "tools")
+    log = job / "build.log"
+    print("Bereite Kernel vor. Protokoll:", log, flush=True)
+    with log.open("w") as f:
+
+        def make(*args):
+            result = sp.run(
+                ["makepkg", "--nodeps", *args],
+                cwd=job,
+                env=env,
+                stdout=f,
+                stderr=sp.STDOUT,
+                check=False,
+            )
+            need(result.returncode == 0, "Build fehlgeschlagen. Siehe " + str(log))
+
+        make("--nobuild")
+        base = job / "src" / ("linux-" + t.tag) / "build/base"
+        need((base / "version").read_text().strip() == t.release, "Unerwartete Kernelkennung")
+        if prepare:
+            shutil.rmtree(job / "src")
+            shutil.rmtree(job / "tools")
+            return
+        print("Kompiliere mit sechs Jobs. Das kann etwa 15 bis 30 Minuten dauern.", flush=True)
+        make("--noextract")
+    pkg = job / t.filename
+    payload = validate_package(pkg, t)
+    need(
+        payload["image"] == digest(base / "arch/arm64/boot/Image")
+        and payload["dtb"] == digest(base / "arch/arm64/boot/dts/apple/t8103-j293.dtb"),
+        "Build und Paket weichen ab.",
+    )
+    need(
+        set((MOD / t.stock / "modules.order").read_text().splitlines())
+        == {
+            "kernel/" + p.removesuffix(".o") + ".ko"
+            for p in (base / "modules.order").read_text().splitlines()
+        },
+        "Modulliste weicht vom regulären Kernel ab.",
+    )
+    print("Paket:", pkg, "\nSHA-256:", digest(pkg))
+    shutil.rmtree(job / "src")
+    shutil.rmtree(job / "tools")
+    shutil.rmtree(job / "pkg", ignore_errors=True)
+    return pkg
+
+
+def atomic(path, data, mode=0o644):
+    need(not path.is_symlink(), "Unerwarteter Link: " + str(path))
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = P(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            if path.parent != ESP:
+                os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            need(temp.read_bytes() == data, "Schreibprüfung fehlgeschlagen: " + str(path))
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+    need(path.read_bytes() == data, "Verifikation fehlgeschlagen: " + str(path))
+
+
+def rescue_files(stock):
+    part, _, _ = machine()
+    script = (
+        (HERE / "restore-macos.sh")
+        .read_text()
+        .replace(ORIG, sha(stock))
+        .replace("@ESP_PARTUUID@", part)
+    )
+    note = (
+        (HERE / "RECOVERY.txt")
+        .read_text()
+        .replace(ORIG, sha(stock))
+        .replace("@ESP_PARTUUID@", part)
+    )
+    need(sha(stock) in script and sha(stock) in note, "Rettungsvorlagen unvollständig")
+    sp.run(["sh", "-n"], input=script, text=True, check=True)
+    atomic(RESCUE, stock)
+    atomic(ESP / "restore-macos.sh", script.encode())
+    atomic(ESP / "RECOVERY.txt", note.encode())
+    os.sync()
+
+
+def stock_mode(stock):
+    if BIN.read_bytes() != stock:
+        atomic(BIN, stock)
+    MARK.unlink(missing_ok=True)
+    os.sync()
+    need(BIN.read_bytes() == stock and not MARK.exists(), "Rückfallprüfung fehlgeschlagen")
+
+
+def check_grub():
+    cfg = BOOT / "grub/grub.cfg"
+    text = cfg.read_text()
+    need(
+        "source ${config_directory}/custom.cfg" in text
+        and 'set default="0"' in text
+        and "linux" in text
+        and "/@/boot/vmlinuz-linux-asahi " in text
+        and "/@/boot/initramfs-linux-asahi.img" in text
+        and "gnulinux-simple-" + machine()[1] in text
+        and not re.search("^next_entry=.+", (BOOT / "grub/grubenv").read_text(), re.MULTILINE),
+        "GRUB-Standard oder einmalige Startauswahl geändert.",
+    )
+    sp.run(["grub-script-check", cfg], check=True)
+    sp.run(["grub-script-check", MENU], check=True)
+
+
+def check_installed(t):
+    need(kernel(NAME) == t.release and version(NAME) == t.pkg, "Paketversion stimmt nicht.")
+    need(
+        digest(MOD / t.release / "vmlinuz") == digest(FD / ("vmlinuz-" + NAME)),
+        "Falsches Boot-Image.",
+    )
+    for mod in ("tps6598x_core", "tps6598x", "appledrm", "btrfs", "hid_apple", "phy_apple_atc"):
+        need(
+            cmd("modinfo", "-k", t.release, "-F", "vermagic", mod).startswith(t.release + " "),
+            "Modul fehlt: " + mod,
+        )
+    contents = cmd("lsinitcpio", FD / f"initramfs-{NAME}.img")
+    need(
+        all(x in contents for x in ("hooks/asahi", t.release + "/", "hid-apple.ko", "btrfs.ko")),
+        "initramfs unvollständig.",
+    )
+    validate_dtb(DTB.read_bytes())
+
+
+def install_package(path, t):
+    sp.run(["pacman", "-U", "--noconfirm", path], check=True)
+    sp.run(["depmod", t.release], check=True)
+    sp.run(["mkinitcpio", "-p", NAME], check=True)
+    check_installed(t)
+
+
+def previous_package(t):
+    paths = [STATE / "stage-7.3.9-j293" / t.filename, STATE / "packages" / t.filename]
+    for path in paths:
+        if path.is_file():
+            hashes = validate_package(path, t)
+            need(
+                hashes == {"dtb": digest(DTB), "image": digest(MOD / t.release / "vmlinuz")},
+                "Gesichertes Paket weicht ab",
+            )
+            return path
+    raise Stop("Kein gesichertes passendes Vorgängerpaket. Keine Installation.")
+
+
+def preflight_root():
+    check_grub()
+    need(
+        shutil.disk_usage(ESP).free > 70 * 1024**2 and shutil.disk_usage(STATE).free > 2 * 1024**3,
+        "Zu wenig Platz für Sicherung oder Installation.",
+    )
+    return {
+        p: digest(p)
+        for p in (
+            BOOT / "grub/grub.cfg",
+            BOOT / "vmlinuz-linux-asahi",
+            BOOT / "initramfs-linux-asahi.img",
+            PRESET,
+            FD / "mkinitcpio.conf",
+        )
+    }
+
+
+def publish(t, stock, test):
+    need(RESCUE.read_bytes() == stock, "EFI-Sicherung weicht ab.")
+    atomic(MENU, t.menu())
+    check_grub()
+    atomic(BIN, test)
+    os.sync()
+    atomic(MARK, (sha(test) + "\n").encode())
+    os.sync()
+
+
+def archive_boot(backup):
+    sp.run(
+        [
+            "tar",
+            "-C",
+            "/",
+            "-cpf",
+            backup / "boot.tar",
+            "boot",
+            "etc/mkinitcpio.d",
+            "etc/mkinitcpio.conf",
+            "etc/default/grub",
+        ],
+        check=True,
+    )
+
+
+def commit(mode, expected, target, package_hash):
+    t, prev, stock, test, action, rawhash = snapshot()
+    need(
+        mode == "stock" or (mode == action and mode in ("repair", "build")),
+        "Zustand geändert. Erneut aufrufen.",
+    )
+    need(t.version == target and expected == rawhash, "Abbild oder System hat sich geändert.")
+    protected = preflight_root()
+    if mode == "build":
+        need(not (MOD / t.release).exists(), "Zielverzeichnis ist bereits vorhanden.")
+    backup = STATE / "updates" / time.strftime("%Y%m%d-%H%M%S")
+    backup.mkdir(mode=0o700, parents=True)
+    print("Sicherung:", backup, flush=True)
+    archive_boot(backup)
+    listing = cmd("tar", "-tf", backup / "boot.tar").splitlines()
+    need(
+        all(
+            p in listing
+            for p in [
+                "boot/grub/custom.cfg",
+                "boot/efi/m1n1/boot.bin",
+                "boot/initramfs-linux-asahi.img",
+                "boot/fairydust/initramfs-linux-asahi-fairydust.img",
+            ]
+        ),
+        "Unvollständige Sicherung",
+    )
+    saved_menu = MENU.read_bytes()
+    atomic(backup / "asahi-stock.bin", stock, 0o600)
+    atomic(backup / "custom.cfg", saved_menu, 0o600)
+    if mode == "build":
+        oldpkg = previous_package(prev)
+        shutil.copyfile(oldpkg, backup / prev.filename)
+        need(digest(oldpkg) == digest(backup / prev.filename), "Paketkopie fehlerhaft")
+        pkg = backup / t.filename
+        with pkg.open("xb") as f:
+            shutil.copyfileobj(sys.stdin.buffer, f)
+        need(digest(pkg) == package_hash, "Übertragenes Paket weicht ab.")
+        hashes = validate_package(pkg, t)
+        need(int(cmd("vercmp", t.pkg, prev.pkg)) > 0, "Kein automatisches Downgrade.")
+    (backup / "SHA256SUMS").write_text(
+        "".join(f"{digest(f)}  {f.name}\n" for f in backup.iterdir() if f.is_file())
+    )
+    sp.run(["sha256sum", "-c", "SHA256SUMS"], cwd=backup, check=True)
+    need(
+        snapshot()[-1] == rawhash
+        and preflight_root() == protected
+        and version("linux-asahi") == target,
+        "Paralleles Systemupdate erkannt.",
+    )
+    os.sync()
+    changed = False
+    try:
+        # Keep a bootable stock path during the transaction. GRUB uses entry 0 without the marker.
+        stock_mode(stock)
+        rescue_files(stock)
+        if mode == "stock":
+            print("Reguläres Asahi-Abbild aktiviert. Fairydust bleibt installiert.")
+            return
+        if mode == "build":
+            changed = True
+            install_package(pkg, t)
+            need(
+                hashes == {"image": digest(FD / ("vmlinuz-" + NAME)), "dtb": digest(DTB)},
+                "Paketinhalt stimmt nicht überein.",
+            )
+            (STATE / "packages").mkdir(exist_ok=True, mode=0o700)
+            atomic(STATE / "packages" / t.filename, pkg.read_bytes(), 0o600)
+        else:
+            check_installed(t)
+        need(
+            version("linux-asahi") == target
+            and preflight_root() == protected
+            and BIN.read_bytes() == stock,
+            "Asahi-Startdateien verändert. Vorgang abgebrochen.",
+        )
+        _, test = images(stock, MOD / t.stock / "dtbs", DTB.read_bytes())
+        publish(t, stock, test)
+        need(snapshot()[4] == "ok", "Nachprüfung des installierten Systems fehlgeschlagen.")
+    except BaseException:
+        print("Fehler. Stelle die reguläre Asahi-Startauswahl wieder her.", file=sys.stderr)
+        if version("linux-asahi") == target:
+            stock_mode(stock)
+            atomic(MENU, saved_menu)
+            if changed and version(NAME) != prev.pkg:
+                install_package(backup / prev.filename, prev)
+            need(preflight_root() == protected, "Regulären Bootpfad manuell überprüfen!")
+            print("Reguläres Asahi ausgewählt. Sicherung:", backup, file=sys.stderr)
+        else:
+            print("Gleichzeitige Kerneländerung. Vor Neustart manuell prüfen!", file=sys.stderr)
+        raise
+    print("Geprüft und aktiviert:", t.release, "· GRUB 2 Sekunden. Kein automatischer Neustart.")
+
+
+def privileged(args):
+    need(
+        HERE == P("/usr/local/lib/fairydust-update")
+        and HERE.stat().st_uid == 0
+        and os.geteuid() == 0
+        and len(args) == 4,
+        "Ungültiger Installationsaufruf",
+    )
+    os.chdir("/")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/bin:/bin", LC_ALL="C", HOME="/root")
+    os.umask(0o022)
+    with (STATE / "update.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        commit(*args)
+
+
+def main():
+    if sys.argv[1:] == ["--audit-install"] and os.geteuid() == 0:
+        _, prev, _, _, _, _ = snapshot()
+        preflight_root()
+        previous_package(prev)
+        check_installed(prev)
+        print("Startdateien, Rückfallpaket und initramfs geprüft.")
+        return
+    if sys.argv[1:2] == ["--commit"]:
+        return privileged(sys.argv[2:])
+    parser = argparse.ArgumentParser(
+        description="Nach dem Systemupdate vor dem Neustart als Benutzer aufrufen. Apple J293 / Arch Linux ARM."
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--check", action="store_true", help="Nur lokal prüfen, Rückgabewert 2 bei Handlungsbedarf."
+    )
+    group.add_argument(
+        "--upstream",
+        action="store_true",
+        help="Zusätzlich Upstream und ALARM-Rezept online prüfen, nichts installieren.",
+    )
+    group.add_argument(
+        "--prepare",
+        action="store_true",
+        help="Quellen und Toolchain prüfen, make prepare ausführen.",
+    )
+    group.add_argument(
+        "--build-only", action="store_true", help="Paket bauen und prüfen, nichts installieren."
+    )
+    group.add_argument(
+        "--stock",
+        action="store_true",
+        help="Regulären Asahi-Bootpfad aktivieren, Fairydust behalten.",
+    )
+    args = parser.parse_args()
+    need(os.geteuid() != 0, "Bitte ohne sudo starten. Das Tool fragt bei Bedarf selbst danach.")
+    if args.upstream or args.prepare or args.build_only:
+        machine()
+        t = Target(version("linux-asahi"))
+        need(kernel("linux-asahi") == t.stock, "Unerwartete Version von linux-asahi.")
+        if args.upstream:
+            upstream()
+            recipe(t)
+            print("Passendes Paket-Rezept und geprüfte Fairydust-Änderungen gefunden.")
+            return
+        CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (CACHE / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            build(t, args.prepare)
+        print("Prüfung abgeschlossen. Keine Systemänderung.")
+        return
+    s = snapshot()
+    t, _, stock, _, action, rawhash = s
+    report(s)
+    if args.check:
+        return 0 if action == "ok" else 2
+    if args.stock:
+        if not MARK.exists() and rawhash == sha(stock):
+            print("Regulärer Start ist bereits aktiv.")
+            return
+        action = "stock"
+    if action == "ok":
+        return
+    if action == "build":
+        need(
+            sys.stdin.isatty(),
+            "Für die Installation bitte im Terminal starten oder --build-only nutzen.",
+        )
+    need(
+        HERE == P("/usr/local/lib/fairydust-update") and HERE.stat().st_uid == 0,
+        "Änderungen nur über die geprüfte, systemweit installierte Kopie.",
+    )
+    pkg = None
+    CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (CACHE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == "build":
+            pkg = build(t)
+        print(
+            {
+                "repair": "Gemeinsamen J293-Device-Tree und Rettungskopie erneuern.",
+                "stock": "Fairydust-Auswahl deaktivieren und regulären Device Tree laden.",
+                "build": "Lokales Kernelpaket ersetzen, initramfs und gemeinsamen Device Tree aktualisieren.",
+            }[action]
+        )
+        print("Das betrifft den nächsten Start. Das reguläre Kernelpaket bleibt erhalten.")
+        if input("Sicherung anlegen und Änderung anwenden? [j/N] ").strip().lower() not in (
+            "ja",
+            "j",
+        ):
+            print("Unverändert.")
+            return 2
+        with (pkg or P("/dev/null")).open("rb") as src:
+            sp.run(
+                [
+                    "sudo",
+                    "--",
+                    P(__file__).resolve(),
+                    "--commit",
+                    action,
+                    rawhash,
+                    t.version,
+                    digest(pkg) if pkg else "-",
+                ],
+                stdin=src,
+                check=True,
+            )
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() or 0)
+    except (
+        Stop,
+        OSError,
+        sp.SubprocessError,
+        ValueError,
+        KeyError,
+        IndexError,
+        struct.error,
+        tarfile.TarError,
+        EOFError,
+        KeyboardInterrupt,
+    ) as e:
+        print("Abbruch:", str(e) or "Unterbrochen", file=sys.stderr)
+        print(
+            "Vor dem Neustart Bootzustand prüfen. Bei Patch- oder Buildproblemen: fairydust-update --stock",
+            file=sys.stderr,
+        )
+        sys.exit(1)

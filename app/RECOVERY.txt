@@ -1,0 +1,33 @@
+J293 / ALARM - Rettung fuer die zuletzt gepruefte Kernelversion
+==========================================================
+Bei schwarzem Bildschirm den externen Monitor abziehen. Mac ausschalten.
+Ein/Aus gedrueckt halten, bis die Startoptionen erscheinen. Optionen >
+Fortfahren > Dienstprogramme > Terminal. Alternativ macOS mit sudo nutzen.
+
+diskutil list
+diskutil info diskXsY
+
+diskXsY durch die Kennung von "EFI - ASAHI" ersetzen.
+Die Partition UUID MUSS @ESP_PARTUUID@ sein.
+Keine Partition loeschen oder formatieren. Bei Uebereinstimmung:
+
+diskutil mount diskXsY
+diskutil info diskXsY
+cd "/Volumes/EFI - ASAHI/m1n1"
+sh ./restore-macos.sh
+
+Tatsaechlichen Mount Point aus diskutil info verwenden. Bei Erfolg:
+cd /
+diskutil unmount diskXsY
+Dann Asahi erneut starten. Die alte grub.cfg wurde nie ersetzt.
+
+Falls das Skript mangels Werkzeug abbricht, UUID nochmals abgleichen.
+Im m1n1-Ordner die Sicherung pruefen (shasum -a 256 stock-j293.bin
+oder openssl dgst -sha256 stock-j293.bin). Erwartet wird
+@STOCK_HASH@
+Bei genau diesem Wert:
+cp stock-j293.bin rescue.tmp && cmp stock-j293.bin rescue.tmp && sync && mv -f rescue.tmp boot.bin && sync && cmp stock-j293.bin boot.bin
+Bei vorhandener Markierung: mv fairydust.on fairydust.off
+sync
+Nach Rueckkehr in den regulaeren Kernel fairydust-update --check aufrufen.
+Kein altes Abbild nach spaeteren Kernel-/Bootloader-Updates einspielen.

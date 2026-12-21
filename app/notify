@@ -1,0 +1,31 @@
+#!/bin/bash
+set -u
+export PATH=/usr/local/bin:/usr/bin:/bin
+# The ALPM transaction must finish first. This service runs as the desktop user.
+sleep 3
+for ((i=0;i<600;i++)); do
+    [[ -e /var/lib/pacman/db.lck ]] || break
+    sleep 1
+done
+if [[ -e /var/lib/pacman/db.lck ]]; then
+    notify-send -a Fairydust 'Pacman arbeitet noch' 'Danach vor dem Neustart fairydust-update im Terminal ausführen.'
+    exit 0
+fi
+status=0
+/usr/local/bin/fairydust-update --check || status=$?
+case $status in
+    0) exit 0 ;;
+    2) title='Fairydust vor dem Neustart aktualisieren'
+       body='Nach Abschluss aller Updates öffnen. Alternativ fairydust-update im Terminal starten.' ;;
+    *) title='Fairydust konnte den Bootzustand nicht prüfen'
+       body='Vor dem Neustart die Diagnose im Terminal ansehen.' ;;
+esac
+choice=$(notify-send -a Fairydust -i arch-update-blue -u critical -t 0 \
+    -A 'open=Im Terminal öffnen' -A 'later=Später' "$title" "$body") || exit 1
+if [[ $choice == open ]]; then
+    if (( status == 2 )); then
+        exec /usr/bin/systemd-run --quiet --user --collect /usr/bin/konsole --separate --hold -e /usr/local/bin/fairydust-update
+    else
+        exec /usr/bin/systemd-run --quiet --user --collect /usr/bin/konsole --separate --hold -e /usr/local/bin/fairydust-update --check
+    fi
+fi

@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/modules/*/dtbs/*
+Target = usr/lib/asahi-boot/*
+
+[Action]
+Description = Fairydust vor dem Neustart prüfen (KDE-Hinweis oder fairydust-update nach Abschluss aller Updates)
+When = PostTransaction
+Exec = /usr/bin/touch /run/fairydust-update.pending

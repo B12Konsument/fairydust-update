@@ -1,0 +1,7 @@
+[Unit]
+Description=Fairydust nach Pacman-Updates prüfen
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/fairydust-update/notify
+TimeoutStartSec=infinity

@@ -1,0 +1,13 @@
+[
+  "HACK: arm64: dts: apple: t60xx: j[34]75: Mark ps_atc1_common as always on",
+  "HACK: arm64: dts: apple: t60xx: j[34]1[46]: Mark ps_atc1_common as always on",
+  "HACK: arm64: dts: apple: t8112: Mark ps_atc1_common as always on",
+  "HACK: arm64: dts: apple: t8103: Mark ps_atc1_common as always on",
+  "arm64: dts: apple: t6020-j474s: Add dp-altmode hacks",
+  "arm64: dts: apple: t60xx: j[34]75: Add dp-altmode hacks",
+  "arm64: dts: apple: t60xx: j[34]1[46]: Add dp-altmode hacks",
+  "arm64: dts: apple: t8112: Add dp-altmode dts hacks",
+  "arm64: dts: apple: t8103: Add dp-altmode dts hacks",
+  "usb: typec: tipd: HACK: Use drm oob hotplug event",
+  "usb: typec: tipd: Track data_status changes for CD321x"
+]
