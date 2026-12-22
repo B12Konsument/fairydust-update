@@ -1,0 +1,403 @@
+#!/usr/bin/python3 -I
+"""First boot on the documented J293 layout. Never download or compile as root."""
+
+import argparse
+import json
+import os
+import re
+import runpy
+import shutil
+import struct
+import subprocess as sp
+import sys
+import tarfile
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+fd = SimpleNamespace(**runpy.run_path(str(ROOT / "app/fairydust-update")))
+need = fd.need
+BACKUP = fd.STATE / "first-install"
+EXAMPLES = ROOT / "examples"
+RECOVERY = ("stock-j293.bin", "restore-macos.sh", "RECOVERY.txt")
+
+
+def trial_menu(t):
+    menu = t.menu()
+    default = (
+        b'    if [ -z "${boot_once}" ]; then\n      set default=asahi-fairydust-j293\n    fi\n'
+    )
+    need(
+        menu.count(default) == 1 and menu.count(b"set timeout=2\n") == 1,
+        "Review the changed GRUB template before the first boot.",
+    )
+    trial = menu.replace(default, b"").replace(b"set timeout=2\n", b"set timeout=12\n")
+    need(
+        b"set default" not in trial and b"@ROOT_UUID@" not in trial and b"@ESP_UUID@" not in trial,
+        "Invalid first-boot menu.",
+    )
+    return trial
+
+
+def baseline(t):
+    part, root, _ = fd.machine()
+    need(
+        fd.kernel("linux-asahi") == t.stock and fd.version("linux-asahi") == t.version,
+        "Stock kernel and package differ.",
+    )
+    need(not Path("/var/lib/pacman/db.lck").exists(), "Wait for pacman to finish.")
+    need(
+        not any(Path(p).exists() for p in ("/etc/default/update-m1n1", "/etc/m1n1.conf")),
+        "Custom m1n1 configuration detected.",
+    )
+    cfg = fd.BOOT / "grub/grub.cfg"
+    env = fd.BOOT / "grub/grubenv"
+    text = cfg.read_text()
+    first = re.search(r"^menuentry .*?^}", text, re.MULTILINE | re.DOTALL)
+    need(
+        first
+        and first[0].startswith("menuentry 'Arch Linux' ")
+        and "gnulinux-simple-" + root in first[0]
+        and re.search(r"^\s*linux\s+/@/boot/vmlinuz-linux-asahi\s+", first[0], re.MULTILINE)
+        and "root=UUID=" + root in first[0]
+        and "rootflags=subvol=@" in first[0]
+        and re.search(r"^\s*initrd\s+/@/boot/initramfs-linux-asahi.img\s*$", first[0], re.MULTILINE)
+        and 'set default="0"' in text
+        and "source ${config_directory}/custom.cfg" in text
+        and not re.search(r"^next_entry=.+", env.read_text(), re.MULTILINE),
+        "Expected stock Arch Linux as GRUB entry 0, custom.cfg support and no pending boot override.",
+    )
+    sp.run(["grub-script-check", cfg], check=True)
+    sp.run(["grub-script-check"], input=trial_menu(t), check=True)
+    image = fd.BOOT / "vmlinuz-linux-asahi"
+    initrd = fd.BOOT / "initramfs-linux-asahi.img"
+    need(
+        fd.digest(image) == fd.digest(fd.MOD / t.stock / "vmlinuz")
+        and initrd.stat().st_size > 1000000,
+        "Stock kernel or initramfs mismatch.",
+    )
+    files = [
+        cfg,
+        image,
+        initrd,
+        fd.BOOT / "efi/EFI/BOOT/BOOTAA64.EFI",
+        Path("/etc/default/grub"),
+        Path("/etc/mkinitcpio.conf"),
+        fd.PRESET.parent / "linux-asahi.preset",
+        fd.MOD / t.stock / "dtbs/t8103-j293.dtb",
+    ]
+    return {"partition": part, "version": t.version, "files": {str(p): fd.digest(p) for p in files}}
+
+
+def clean_start(t):
+    need(
+        os.uname().machine == "aarch64" and os.sysconf("SC_PAGE_SIZE") == 16384,
+        "Expected an AArch64 kernel with 16 KiB pages.",
+    )
+    root = fd.machine()[1]
+    source = fd.cmd("findmnt", "-rn", "-o", "SOURCE", "--mountpoint", "/").split("[", 1)[0]
+    need(
+        source.startswith("/dev/")
+        and fd.cmd("lsblk", "-snro", "TYPE", source).split() == ["part", "disk"],
+        "Expected a direct, unencrypted root partition.",
+    )
+    args = Path("/proc/cmdline").read_text().split()
+    need(
+        all(
+            arg in ("rw", "quiet", "rootflags=subvol=@", "root=UUID=" + root)
+            or re.fullmatch(r"loglevel=[0-7]", arg)
+            or arg == "BOOT_IMAGE=/@/boot/vmlinuz-linux-asahi"
+            for arg in args
+        ),
+        "Custom kernel arguments would be lost. Review the GRUB template before porting.",
+    )
+    need(os.uname().release == t.stock, "Boot the installed stock kernel first.")
+    need(fd.NAME not in fd.cmd("pacman", "-Qq").splitlines(), "Fairydust is already installed.")
+    paths = [
+        fd.STATE,
+        fd.MENU,
+        fd.FD,
+        fd.PRESET,
+        Path(str(fd.PRESET) + ".pacsave"),
+        fd.MOD / t.release,
+        fd.DTB.parent,
+        fd.MARK,
+        fd.ESP / "fairydust.off",
+        *(fd.ESP / p for p in RECOVERY),
+    ]
+    for p in paths:
+        need(not p.exists() and not p.is_symlink(), f"Already exists, refusing to overwrite {p}")
+    need(
+        shutil.disk_usage(fd.ESP).free > 100 * 1024**2
+        and min(shutil.disk_usage(p).free for p in (fd.BOOT, fd.STATE.parent)) > 3 * 1024**3,
+        "Allow over 100 MiB on the ESP and over 3 GiB on /boot and /var.",
+    )
+    state = baseline(t)
+    raw = fd.BIN.read_bytes()
+    # The empty replacement is never written. This checks all stock DTBs and U-Boot.
+    need(raw == fd.images(raw, fd.MOD / t.stock / "dtbs", b"")[0], "Expected stock boot.bin.")
+    return state, raw
+
+
+def package_images(t, package, stock):
+    hashes = fd.validate_package(package, t)
+    with tarfile.open(package, "r:xz") as archive:
+        item = next(m for m in archive if m.name.removeprefix("./") == str(fd.DTB).lstrip("/"))
+        dtb = archive.extractfile(item).read()
+    need(fd.sha(dtb) == hashes["dtb"], "Package DTB mismatch.")
+    original, candidate = fd.images(stock, fd.MOD / t.stock / "dtbs", dtb)
+    need(stock == original and candidate != stock, "The current image is not stock.")
+    return hashes, candidate
+
+
+def stage(t, source, expected):
+    state, stock = clean_start(t)
+    need(
+        re.fullmatch("[0-9a-f]{64}", expected)
+        and source.name == t.filename
+        and source.is_file()
+        and source.stat().st_size < 512 * 1024**2,
+        "Use the exact package path and SHA-256 printed by --build-only.",
+    )
+    need(fd.digest(source) == expected, "Package checksum mismatch.")
+    payload, candidate = package_images(t, source, stock)
+    templates = {
+        path: (EXAMPLES / path.name).read_bytes() for path in (fd.PRESET, fd.FD / "mkinitcpio.conf")
+    }
+    need(
+        fd.sha(templates[fd.PRESET])
+        == "dc293d27181e69ac0b7e6d50056c3d44b48ca8d50398a1b72b34298e3731ebe6"
+        and fd.sha(templates[fd.FD / "mkinitcpio.conf"])
+        == "48a9a51df7992762bc9fbc9f7bd2c834ebad638f78b3b6d4c2c9f605307973d0",
+        "Unexpected mkinitcpio templates.",
+    )
+    print("Back up /boot, create recovery files and install", t.filename)
+    need(
+        input("Keep stock boot active and stage the test? [y/N] ").strip().lower() in ("y", "yes"),
+        "Cancelled before staging.",
+    )
+    need(clean_start(t) == (state, stock), "Stock configuration changed.")
+    fd.STATE.mkdir(mode=0o700)
+    BACKUP.mkdir(mode=0o700)
+    packages = fd.STATE / "packages"
+    packages.mkdir(mode=0o700)
+    package = packages / t.filename
+    fd.atomic(package, source.read_bytes(), 0o600)
+    need(fd.digest(package) == expected, "Staged package differs.")
+    fd.archive_boot(BACKUP)
+    with tarfile.open(BACKUP / "boot.tar") as archive:
+        need(
+            archive.extractfile("boot/efi/m1n1/boot.bin").read() == stock
+            and all(
+                p in archive.getnames()
+                for p in (
+                    "boot/grub/grub.cfg",
+                    "boot/vmlinuz-linux-asahi",
+                    "boot/initramfs-linux-asahi.img",
+                )
+            ),
+            "Boot archive verification failed.",
+        )
+    fd.atomic(BACKUP / "boot.bin", stock, 0o600)
+    record = {
+        "baseline": state,
+        "stock": fd.sha(stock),
+        "test": fd.sha(candidate),
+        "archive": fd.digest(BACKUP / "boot.tar"),
+        "package": expected,
+        "templates": {str(path): fd.sha(content) for path, content in templates.items()},
+    }
+    fd.atomic(BACKUP / "manifest.json", json.dumps(record, indent=2).encode(), 0o600)
+    os.sync()
+    need(
+        baseline(t) == state and fd.BIN.read_bytes() == stock, "Stock files changed during backup."
+    )
+    fd.rescue_files(stock)
+    fd.FD.mkdir()
+    for path, content in templates.items():
+        fd.atomic(path, content)
+    # Preserve pacman's interactive transaction summary and confirmation.
+    sp.run(["pacman", "-U", package], check=True)
+    sp.run(["depmod", t.release], check=True)
+    sp.run(["mkinitcpio", "-p", fd.NAME], check=True)
+    fd.check_installed(t)
+    need(
+        payload == {"image": fd.digest(fd.MOD / t.release / "vmlinuz"), "dtb": fd.digest(fd.DTB)},
+        "Installed files differ from package.",
+    )
+    need(
+        baseline(t) == state and fd.BIN.read_bytes() == stock and not fd.MARK.exists(),
+        "A package hook changed the stock boot configuration. Check it before rebooting!",
+    )
+    fd.atomic(fd.MENU, trial_menu(t))
+    os.sync()
+    verify(t)
+    print("Staged. Stock boot is unchanged. Save the recovery files off-device before testing.")
+
+
+def verify(t):
+    record = json.loads((BACKUP / "manifest.json").read_text())
+    need(
+        record["baseline"] == baseline(t),
+        "Stock files or versions changed. Do not reuse this backup.",
+    )
+    stock = (BACKUP / "boot.bin").read_bytes()
+    need(
+        fd.sha(stock) == record["stock"]
+        and fd.RESCUE.read_bytes() == stock
+        and fd.digest(BACKUP / "boot.tar") == record["archive"],
+        "Recovery backup mismatch.",
+    )
+    for name in RECOVERY[1:]:
+        data = (
+            (fd.HERE / name)
+            .read_text()
+            .replace(fd.ORIG, record["stock"])
+            .replace("@ESP_PARTUUID@", record["baseline"]["partition"])
+        )
+        need((fd.ESP / name).read_text() == data, f"Recovery file mismatch in {name}")
+    for path in (fd.PRESET, fd.FD / "mkinitcpio.conf"):
+        need(
+            record["templates"][str(path)] == fd.digest(path),
+            "The staged mkinitcpio configuration changed.",
+        )
+    fd.check_installed(t)
+    fd.check_grub()
+    need(fd.digest(fd.previous_package(t)) == record["package"], "Rollback package changed.")
+    original, candidate = fd.images(
+        fd.BIN.read_bytes(), fd.MOD / t.stock / "dtbs", fd.DTB.read_bytes()
+    )
+    need(original == stock and fd.sha(candidate) == record["test"], "Boot image mismatch.")
+    return stock, candidate
+
+
+def select(t, action):
+    stock, candidate = verify(t)
+    current = fd.MENU.read_bytes()
+    trial = trial_menu(t)
+    need(current == trial or (action == "stock" and current == t.menu()), "Unexpected GRUB menu.")
+    if action == "stock":
+        fd.stock_mode(stock)
+        print("Stock image restored and Fairydust marker disabled. Boot Arch Linux.")
+        return
+    if action == "test":
+        need(
+            os.uname().release == t.stock and fd.BIN.read_bytes() == stock and not fd.MARK.exists(),
+            "Test activation requires the stock kernel, stock image and no marker.",
+        )
+        print(
+            "Both kernels will share the experimental device tree. GRUB still defaults to Arch Linux."
+        )
+        need(
+            input(
+                "Type TEST only after verifying an independent recovery copy and Recovery access: "
+            )
+            == "TEST",
+            "Test cancelled.",
+        )
+        need(
+            verify(t) == (stock, candidate)
+            and fd.BIN.read_bytes() == stock
+            and fd.MENU.read_bytes() == trial
+            and fd.RESCUE.read_bytes() == stock,
+            "Boot files changed during confirmation.",
+        )
+        try:
+            fd.atomic(fd.BIN, candidate)
+            os.sync()
+            fd.atomic(fd.MARK, (fd.sha(candidate) + "\n").encode())
+            os.sync()
+            need(
+                fd.BIN.read_bytes() == candidate
+                and fd.MARK.read_text().strip() == fd.sha(candidate),
+                "Test activation failed.",
+            )
+        except BaseException:
+            fd.stock_mode(stock)
+            raise
+        print("Test ready. Manually choose Fairydust within 12 seconds in GRUB.")
+        return
+    need(
+        action == "promote"
+        and os.uname().release == t.release
+        and fd.BIN.read_bytes() == candidate
+        and fd.MARK.read_text().strip() == fd.sha(candidate),
+        "Boot and test the staged Fairydust kernel first.",
+    )
+    need(
+        input("Make Fairydust the default with a two-second menu? [y/N] ").strip().lower()
+        in ("y", "yes"),
+        "Keeping the test menu.",
+    )
+    need(
+        verify(t) == (stock, candidate)
+        and fd.MENU.read_bytes() == trial
+        and fd.BIN.read_bytes() == candidate
+        and fd.MARK.read_text().strip() == fd.sha(candidate),
+        "Boot files changed during confirmation.",
+    )
+    try:
+        fd.atomic(fd.MENU, t.menu())
+        os.sync()
+        fd.check_grub()
+        need(fd.snapshot()[4] == "ok", "Final boot checks failed.")
+    except BaseException:
+        fd.atomic(fd.MENU, trial)
+        os.sync()
+        raise
+    print("Verified Fairydust as the default. The stock kernel remains in GRUB.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=("check", "stage", "test", "promote", "stock"),
+        help="check stock boot, stage PACKAGE SHA256, enable a test, promote after boot or restore stock",
+    )
+    parser.add_argument("package", nargs="?", type=Path)
+    parser.add_argument("sha256", nargs="?")
+    args = parser.parse_args()
+    if (args.action == "stage") != bool(args.package and args.sha256) or (
+        args.action != "stage" and args.package
+    ):
+        parser.error("Only stage takes two arguments, PACKAGE and SHA256.")
+    need(
+        os.geteuid() == 0, "Run this reviewed helper with sudo. Use --build-only as a regular user."
+    )
+    os.environ.clear()
+    os.environ.update(PATH="/usr/bin:/bin", LC_ALL="C", HOME="/root")
+    os.umask(0o022)
+    fd.machine()
+    t = fd.Target(fd.version("linux-asahi"))
+    if args.action == "check":
+        clean_start(t)
+        print("Stock layout verified. Build as your regular user for", t.stock)
+    elif args.action == "stage":
+        stage(t, args.package, args.sha256)
+    else:
+        select(t, args.action)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        fd.Stop,
+        OSError,
+        sp.SubprocessError,
+        ValueError,
+        KeyError,
+        IndexError,
+        struct.error,
+        tarfile.TarError,
+        EOFError,
+        StopIteration,
+        KeyboardInterrupt,
+    ) as exc:
+        print("Stopped.", str(exc) or "Interrupted", file=sys.stderr)
+        print(
+            "Do not reboot after a partial change. Check stock boot files and the first-install guide.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
